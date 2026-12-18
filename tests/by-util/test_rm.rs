@@ -2004,3 +2004,22 @@ fn test_dash_hint_is_shell_escaped() {
         .fails_with_code(1)
         .stderr_contains("./'-a'$'\\t''b'\\''c'' to remove the file '-a'$'\\t''b'\\''c'.");
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn test_rm_interactive_prompt_unwritable_stderr() {
+    // The prompt cannot be shown, but the answer still counts.
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "new");
+
+    ucmd.args(&["-i", "a"])
+        .set_stderr(dev_full)
+        .pipe_in("y\n")
+        .fails_with_code(1);
+
+    assert!(!at.file_exists("a"));
+}

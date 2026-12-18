@@ -4528,3 +4528,23 @@ fn test_mv_exchange_missing_target() {
         .stderr_contains("present")
         .stderr_contains("absent");
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn test_mv_interactive_prompt_unwritable_stderr() {
+    // The prompt cannot be shown, but the answer still counts.
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "new");
+    at.write("b", "old");
+
+    ucmd.args(&["-i", "a", "b"])
+        .set_stderr(dev_full)
+        .pipe_in("y\n")
+        .fails_with_code(1);
+
+    assert_eq!(at.read("b"), "new");
+}

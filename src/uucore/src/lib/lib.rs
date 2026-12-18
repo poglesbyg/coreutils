@@ -580,6 +580,8 @@ pub fn read_os_string_lines<R: std::io::Read>(
 /// `stderr`. A space is also printed at the end for nice spacing between the prompt and
 /// the user input. Any input starting with `'y'` or `'Y'` is interpreted as `yes`.
 ///
+/// If the prompt cannot be written, the exit code is set to 1 and the reply is still read.
+///
 /// # Examples
 /// ```
 /// use uucore::prompt_yes;
@@ -595,14 +597,12 @@ pub fn read_os_string_lines<R: std::io::Read>(
 macro_rules! prompt_yes(
     ($($args:tt)+) => ({
         use std::io::Write;
-        eprint!("{}: ", uucore::util_name());
-        eprint!($($args)+);
-        eprint!(" ");
-        let res = std::io::stderr().flush().map_err(|err| {
-            $crate::error::USimpleError::new(1, err.to_string())
-        });
-        uucore::show_if_err!(res);
-        uucore::read_yes()
+        // `eprint!` would panic if stderr cannot be written to.
+        let prompt = format!("{}: {} ", $crate::util_name(), format_args!($($args)+));
+        if std::io::stderr().write_all(prompt.as_bytes()).is_err() {
+            $crate::error::set_exit_code(1);
+        }
+        $crate::read_yes()
     })
 );
 
