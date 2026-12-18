@@ -3,6 +3,8 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use rstest::rstest;
 use std::fs;
 use tempfile::tempdir;
 use uutests::new_ucmd;
@@ -329,6 +331,48 @@ fn test_sync_multiple_nonexistent_files() {
     let result = new_ucmd!().arg("--data").arg("bad1").arg("bad2").fails();
 
     result.stderr_is("sync: error opening 'bad1': No such file or directory\nsync: error opening 'bad2': No such file or directory\n");
+}
+
+// A bad operand must not keep the operands after it from being synced.
+// /dev/null and /dev/zero can be opened but not synced, so an error syncing
+// the second operand proves that it was reached.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[rstest]
+#[case::missing(&["missing", "/dev/null"], "error opening 'missing'")]
+#[case::missing_data(&["--data", "missing", "/dev/null"], "error opening 'missing'")]
+#[case::sync_fails(&["/dev/zero", "/dev/null"], "error syncing '/dev/zero'")]
+#[case::sync_fails_data(&["--data", "/dev/zero", "/dev/null"], "error syncing '/dev/zero'")]
+fn test_sync_continues_after_bad_operand(#[case] args: &[&str], #[case] first_error: &str) {
+    new_ucmd!()
+        .args(args)
+        .fails_with_code(1)
+        .stderr_contains(first_error)
+        .stderr_contains("error syncing '/dev/null'");
+}
+
+// --file-system has no operand that opens but fails to sync, so use files
+// that cannot be opened.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn test_sync_fs_continues_after_bad_operand() {
+    use uutests::at_and_ucmd;
+
+    if rustix::process::geteuid().is_root() {
+        println!("test skipped: root can open any file");
+        return;
+    }
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    for file in ["unreadable1", "unreadable2"] {
+        at.touch(file);
+        at.set_mode(file, 0o000);
+    }
+
+    ucmd.args(&["--file-system", "missing", "unreadable1", "unreadable2"])
+        .fails_with_code(1)
+        .stderr_contains("missing")
+        .stderr_contains("unreadable1")
+        .stderr_contains("unreadable2");
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

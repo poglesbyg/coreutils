@@ -6,7 +6,7 @@
 use clap::{Arg, ArgAction, Command};
 use std::path::Path;
 use uucore::display::Quotable;
-use uucore::error::{UResult, USimpleError, get_exit_code, set_exit_code};
+use uucore::error::{UResult, USimpleError, set_exit_code};
 use uucore::format_usage;
 use uucore::show_error;
 use uucore::translate;
@@ -24,6 +24,7 @@ mod platform {
     use std::os::unix::fs::OpenOptionsExt;
     use uucore::display::Quotable;
     use uucore::error::FromIo;
+    use uucore::show_if_err;
     use uucore::translate;
 
     use uucore::error::UResult;
@@ -68,32 +69,34 @@ mod platform {
         Ok(f)
     }
 
-    pub fn do_sync_with<F>(files: &[String], op: F) -> UResult<()>
+    /// Applies `op` to each file. A failure is reported and sets the exit
+    /// code, but does not keep the remaining files from being synced.
+    pub fn do_sync_with<F>(files: &[String], op: F)
     where
         F: Fn(File) -> std::io::Result<()>,
     {
         for path in files {
-            let f = open_and_reset_nonblock(path)?;
-            op(f).map_err_context(
-                || translate!("sync-error-syncing-file", "file" => path.quote()),
-            )?;
+            show_if_err!(open_and_reset_nonblock(path).and_then(|f| {
+                op(f).map_err_context(
+                    || translate!("sync-error-syncing-file", "file" => path.quote()),
+                )
+            }));
         }
-        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn do_syncfs(files: &[String]) -> UResult<()> {
+    pub fn do_syncfs(files: &[String]) {
         do_sync_with(files, |f| {
             rustix::fs::syncfs(f).map_err(std::io::Error::from)
-        })
+        });
     }
 
-    pub fn do_fdatasync(files: &[String]) -> UResult<()> {
-        do_sync_with(files, |f| f.sync_data())
+    pub fn do_fdatasync(files: &[String]) {
+        do_sync_with(files, |f| f.sync_data());
     }
 
-    pub fn do_fsync(files: &[String]) -> UResult<()> {
-        do_sync_with(files, |f| f.sync_all())
+    pub fn do_fsync(files: &[String]) {
+        do_sync_with(files, |f| f.sync_all());
     }
 }
 
@@ -104,6 +107,7 @@ mod platform {
     use uucore::display::Quotable;
     use uucore::error::FromIo;
     use uucore::error::{UResult, USimpleError};
+    use uucore::show_if_err;
     use uucore::translate;
     use uucore::wide::{FromWide, ToWide};
     use windows_sys::Win32::Foundation::{
@@ -190,42 +194,47 @@ mod platform {
         Ok(())
     }
 
-    pub fn do_syncfs(files: &[String]) -> UResult<()> {
-        for path in files {
-            let vol_name = Path::new(path)
-                .components()
-                .next()
-                .ok_or_else(|| {
-                    USimpleError::new(1, translate!("sync-error-no-such-file", "file" => path))
-                })?
-                .as_os_str()
-                .to_string_lossy()
-                .into_owned();
-            flush_volume(&vol_name)?;
-        }
-        Ok(())
+    fn syncfs_file(path: &str) -> UResult<()> {
+        let vol_name = Path::new(path)
+            .components()
+            .next()
+            .ok_or_else(|| {
+                USimpleError::new(1, translate!("sync-error-no-such-file", "file" => path))
+            })?
+            .as_os_str()
+            .to_string_lossy()
+            .into_owned();
+        flush_volume(&vol_name)
     }
 
-    pub fn do_fsync(files: &[String]) -> UResult<()> {
-        // Flush just each file (FlushFileBuffers via sync_all), matching GNU.
-        // It needs a write handle, so open each file for write.
+    pub fn do_syncfs(files: &[String]) {
         for path in files {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err_context(|| path.clone())?;
-            file.sync_all().map_err_context(
-                || translate!("sync-error-syncing-file", "file" => path.quote()),
-            )?;
+            show_if_err!(syncfs_file(path));
         }
-        Ok(())
+    }
+
+    fn fsync_file(path: &str) -> UResult<()> {
+        // Flush just this file (FlushFileBuffers via sync_all), matching GNU.
+        // It needs a write handle, so open the file for write.
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err_context(|| path.to_string())?;
+        file.sync_all()
+            .map_err_context(|| translate!("sync-error-syncing-file", "file" => path.quote()))
+    }
+
+    pub fn do_fsync(files: &[String]) {
+        for path in files {
+            show_if_err!(fsync_file(path));
+        }
     }
 }
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let matches = uucore::clap_localization::handle_clap_result(uu_app(), args)?;
-    let files: Vec<String> = matches
+    let mut files: Vec<String> = matches
         .get_many::<String>(ARG_FILES)
         .map(|v| v.map(ToString::to_string).collect())
         .unwrap_or_default();
@@ -237,38 +246,13 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         ));
     }
 
-    for f in &files {
-        // open with O_NONBLOCK to handle fifo files
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            use uucore::error::strip_errno;
-            let path = Path::new(f);
-            if let Err(e) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as _)
-                .open(path)
-                && (e.kind() != std::io::ErrorKind::PermissionDenied || path.is_dir())
-            {
-                let msg = translate!("sync-error-opening-file", "file" => f.quote(), "err" => strip_errno(&e));
-                show_error!("{msg}");
-                set_exit_code(1);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if !Path::new(&f).exists() {
-                show_error!(
-                    "{}",
-                    translate!("sync-error-no-such-file", "file" => f.quote())
-                );
-                set_exit_code(1);
-            }
-        }
-    }
-
-    if get_exit_code() != 0 {
-        return Err(USimpleError::new(1, ""));
+    let has_operands = !files.is_empty();
+    // Report the operands that cannot be opened, and sync the others.
+    files.retain(|f| can_open(f));
+    if has_operands && files.is_empty() {
+        // Nothing left to sync. Do not fall through to the global sync below,
+        // which is only for when no operands were given.
+        return Ok(());
     }
 
     #[allow(clippy::if_same_then_else)]
@@ -277,17 +261,52 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             sync()?;
         } else {
             #[cfg(any(target_os = "linux", target_os = "android", windows))]
-            syncfs(&files)?;
+            syncfs(&files);
         }
     } else if matches.get_flag(options::DATA) {
         #[cfg(unix)]
-        fdatasync(&files)?;
+        fdatasync(&files);
     } else if !files.is_empty() {
-        fsync(&files)?;
+        fsync(&files);
     } else {
         sync()?;
     }
     Ok(())
+}
+
+/// Checks that an operand can be opened. If not, reports the error and sets
+/// the exit code.
+fn can_open(f: &str) -> bool {
+    // open with O_NONBLOCK to handle fifo files
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use uucore::error::strip_errno;
+        let path = Path::new(f);
+        if let Err(e) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as _)
+            .open(path)
+            && (e.kind() != std::io::ErrorKind::PermissionDenied || path.is_dir())
+        {
+            let msg = translate!("sync-error-opening-file", "file" => f.quote(), "err" => strip_errno(&e));
+            show_error!("{msg}");
+            set_exit_code(1);
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !Path::new(f).exists() {
+            show_error!(
+                "{}",
+                translate!("sync-error-no-such-file", "file" => f.quote())
+            );
+            set_exit_code(1);
+            return false;
+        }
+    }
+    true
 }
 
 pub fn uu_app() -> Command {
@@ -325,15 +344,15 @@ fn sync() -> UResult<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
-fn syncfs(files: &[String]) -> UResult<()> {
-    platform::do_syncfs(files)
+fn syncfs(files: &[String]) {
+    platform::do_syncfs(files);
 }
 
 #[cfg(unix)]
-fn fdatasync(files: &[String]) -> UResult<()> {
-    platform::do_fdatasync(files)
+fn fdatasync(files: &[String]) {
+    platform::do_fdatasync(files);
 }
 
-fn fsync(files: &[String]) -> UResult<()> {
-    platform::do_fsync(files)
+fn fsync(files: &[String]) {
+    platform::do_fsync(files);
 }
